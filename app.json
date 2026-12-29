@@ -1,24 +1,50 @@
 {
-  "expo": {
-    "name": "dukkanplus-mobil",
-    "slug": "dukkanplus-mobil",
-    "version": "1.0.0",
-    "orientation": "portrait",
-    "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
-    "ios": {
-      "supportsTablet": true
-    },
-    "android": {
-      "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
-      }
-    },
-    "web": {
-      "favicon": "./assets/favicon.png"
-    }
-  }
+"expo": {
+"name": "DukkanPlus",
+"slug": "dukkanplus",
+"owner": "furkankisi",
+"version": "1.0.0",
+"orientation": "portrait",
+"icon": "./assets/icon.png",
+"userInterfaceStyle": "light",
+"splash": {
+"image": "./assets/icon.png",
+"resizeMode": "contain",
+"backgroundColor": "#CFD5DC"
+},
+"plugins": [
+"expo-video",
+[
+"expo-splash-screen",
+{
+"backgroundColor": "#CFD5DC",
+"image": "./assets/icon.png",
+"imageWidth": 180
+}
+]
+],
+"ios": {
+"supportsTablet": false,
+"bundleIdentifier": "com.dukkanplus.app",
+"buildNumber": "4",
+"infoPlist": {
+"CFBundleDisplayName": "DükkanPlus",
+"ITSAppUsesNonExemptEncryption": false,
+"NSPhotoLibraryUsageDescription": "İşletme logosu ve tahsilat fişi/görseli eklemek için fotoğraf galerinize erişim izni gerekir."
+}
+},
+"android": {
+"package": "com.dukkanplus.app",
+"versionCode": 4,
+"adaptiveIcon": {
+"foregroundImage": "./assets/adaptive-icon.png",
+"backgroundColor": "#CFD5DC"
+}
+},
+"extra": {
+"eas": {
+"projectId": "7a44ad89-1640-4027-a0de-60c1ef451758"
+}
+}
+}
 }
