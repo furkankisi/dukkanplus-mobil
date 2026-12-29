@@ -1,0 +1,391 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Kullanıcının oturum açmış olduğunu doğrular
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // İşletme sahibi (Admin) kontrolü
+    function isShopOwner(shopId) {
+      return isSignedIn() && (
+        request.auth.uid == shopId ||
+        (exists(/databases/$(database)/documents/shops/$(shopId)) &&
+         get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid)
+      );
+    }
+
+    // İşletmeye kayıtlı personel belgesini (gerçek Firebase Auth UID ile) getirir
+    function staffDoc(shopId) {
+      return get(/databases/$(database)/documents/shops/$(shopId)/staff/$(request.auth.uid));
+    }
+
+    // Kullanıcının bu işletmenin personeli olup olmadığını doğrular
+    function isShopStaff(shopId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/shops/$(shopId)/staff/$(request.auth.uid));
+    }
+
+    // İşletme üyesi (Sahip veya Personel) kontrolü
+    function isShopMember(shopId) {
+      return isShopOwner(shopId) || isShopStaff(shopId);
+    }
+
+    // Eksik alan durumlarına karşı güvenli Firebase Authentication MFA kontrolü
+    function hasFirebaseMfa() {
+      return ('firebase' in request.auth.token) &&
+        ('sign_in_second_factor' in request.auth.token.firebase) &&
+        request.auth.token.firebase.sign_in_second_factor != null;
+    }
+
+    // Süreli ve mevcut oturuma (auth_time) bağlı sunucu OTP doğrulama kontrolü
+    function hasValidSessionOtp() {
+      return ('mfaVerifiedUntil' in request.auth.token) &&
+        (request.auth.token.mfaVerifiedUntil is int) &&
+        (request.time.toMillis() < request.auth.token.mfaVerifiedUntil) &&
+        ('mfaAuthTime' in request.auth.token) &&
+        ('auth_time' in request.auth.token) &&
+        (request.auth.token.mfaAuthTime == request.auth.token.auth_time);
+    }
+
+    // P0: Yeni işletmelerde security/config, eski işletmelerde ise shops/{shopId}.twoFactorEnabled alanını denetler
+    function is2FARequired(shopId) {
+      return (
+        exists(/databases/$(database)/documents/shops/$(shopId)/security/config) &&
+        get(/databases/$(database)/documents/shops/$(shopId)/security/config).data.twoFactorEnabled == true
+      ) || (
+        !exists(/databases/$(database)/documents/shops/$(shopId)/security/config) &&
+        exists(/databases/$(database)/documents/shops/$(shopId)) &&
+        get(/databases/$(database)/documents/shops/$(shopId)).data.twoFactorEnabled == true
+      );
+    }
+
+    // P0: 2FA zorunluysa gerçek MFA veya mevcut oturuma bağlı süreli OTP şartını arar
+    function passes2FA(shopId) {
+      return !is2FARequired(shopId) ||
+        hasFirebaseMfa() ||
+        hasValidSessionOtp();
+    }
+
+    // Belirli bir personel yetkisinin açık olduğunu ve 2FA şartını sunucu tarafında doğrular
+    function hasPermission(shopId, permKey) {
+      return passes2FA(shopId) && (
+        isShopOwner(shopId) ||
+        (isShopStaff(shopId) && staffDoc(shopId).data.permissions[permKey] == true)
+      );
+    }
+
+    // Hassas düz metin şifre alanının Firestore'a yazılmasını sunucu tarafında yasaklar
+    function noPlaintextPassword() {
+      return !('password' in request.resource.data);
+    }
+
+    // P1: Oturum açan kullanıcının kendi e-postası için süresi dolmamış ve bekleyen (pending) daveti var mı?
+    function hasValidInvite(shopId) {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/staff_invites/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/staff_invites/$(request.auth.token.email.lower())).data.shopId == shopId &&
+        get(/databases/$(database)/documents/staff_invites/$(request.auth.token.email.lower())).data.status == 'pending' &&
+        get(/databases/$(database)/documents/staff_invites/$(request.auth.token.email.lower())).data.expiresAt is timestamp &&
+        request.time < get(/databases/$(database)/documents/staff_invites/$(request.auth.token.email.lower())).data.expiresAt;
+    }
+
+    // Personel davet koleksiyonu (Belge ID'si: davet edilen e-postanın küçük harfli hali)
+    match /staff_invites/{emailLower} {
+      // Davet edilen kişi kendi davetini okuyabilir; işletme sahibi kendi işletmesinin davetini yönetebilir
+      allow read: if isSignedIn() && (
+        (request.auth.token.email != null && request.auth.token.email.lower() == emailLower) ||
+        (resource != null && isShopOwner(resource.data.shopId) && passes2FA(resource.data.shopId))
+      );
+
+      allow create: if isSignedIn() &&
+        request.resource.data.shopId is string &&
+        isShopOwner(request.resource.data.shopId) &&
+        passes2FA(request.resource.data.shopId) &&
+        request.resource.data.email == emailLower &&
+        request.resource.data.isOwner == false &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.expiresAt is timestamp &&
+        request.resource.data.expiresAt > request.time &&
+        noPlaintextPassword();
+
+      allow update: if isSignedIn() &&
+        resource.data.shopId is string &&
+        isShopOwner(resource.data.shopId) &&
+        passes2FA(resource.data.shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        noPlaintextPassword();
+
+      allow delete: if isSignedIn() && (
+        (isShopOwner(resource.data.shopId) && passes2FA(resource.data.shopId)) ||
+        (request.auth.token.email != null && request.auth.token.email.lower() == emailLower)
+      );
+    }
+
+    // Kullanıcı -> İşletme eşleşme belgesi (sadece kullanıcının kendisi okuyabilir/yönetebilir)
+    match /users/{uid} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn() &&
+        request.auth.uid == uid &&
+        noPlaintextPassword() &&
+        (
+          request.resource.data.shopId == uid ||
+          hasValidInvite(request.resource.data.shopId) ||
+          isShopStaff(request.resource.data.shopId)
+        );
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // İşletme ana profili (P1: Davetli kişi henüz personel olmadan işletme profilini okuyamaz!)
+    match /shops/{shopId} {
+      allow read: if isShopMember(shopId) && passes2FA(shopId);
+
+      // P0: İşletme oluşturulurken ownerUid mutlaka oluşturan kişinin UID'si olmalı
+      allow create: if isSignedIn() &&
+        request.auth.uid == shopId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        noPlaintextPassword();
+
+      // P0: Profil güncellenirken ownerUid değiştirilemez
+      allow update: if isShopOwner(shopId) &&
+        passes2FA(shopId) &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        noPlaintextPassword();
+
+      allow delete: if isShopOwner(shopId) && passes2FA(shopId);
+
+      // P0: Sınırlı 2FA yapılandırma belgesi — İşletme üyeleri OTP başlatmak için okuyabilir
+      match /security/config {
+        allow read: if isShopMember(shopId);
+        allow create: if isShopOwner(shopId) &&
+          request.resource.data.keys().hasOnly(['twoFactorEnabled', 'twoFactorChannel', 'twoFactorTarget', 'updatedAt']) &&
+          request.resource.data.twoFactorEnabled is bool;
+        allow update: if isShopOwner(shopId) &&
+          passes2FA(shopId) &&
+          request.resource.data.keys().hasOnly(['twoFactorEnabled', 'twoFactorChannel', 'twoFactorTarget', 'updatedAt']) &&
+          request.resource.data.twoFactorEnabled is bool;
+        allow delete: if isShopOwner(shopId) && passes2FA(shopId);
+      }
+
+      // Personel listesi: Gerçek Firebase Auth UID (staff/{uid}) ile eşleşir
+      match /staff/{staffUid} {
+        // İşletme sahibi tüm personeli, personel ise yalnızca kendi yetki belgesini okuyabilir
+        allow read: if passes2FA(shopId) && (
+          isShopOwner(shopId) ||
+          (isSignedIn() && request.auth.uid == staffUid)
+        );
+
+        // İşletme sahibi personel ekleyebilir VEYA geçerli (süresi dolmamış) davetli personel kendi UID'siyle aktive eder
+        allow create: if noPlaintextPassword() && (
+          (isShopOwner(shopId) && passes2FA(shopId)) ||
+          (
+            isSignedIn() &&
+            request.auth.uid == staffUid &&
+            hasValidInvite(shopId) &&
+            request.resource.data.uid == staffUid &&
+            request.resource.data.isOwner == false &&
+            request.resource.data.email == request.auth.token.email.lower() &&
+            request.resource.data.permissions == get(/databases/$(database)/documents/staff_invites/$(request.auth.token.email.lower())).data.permissions
+          )
+        );
+
+        allow update: if isShopOwner(shopId) && passes2FA(shopId) && noPlaintextPassword();
+        allow delete: if isShopOwner(shopId) && passes2FA(shopId);
+      }
+
+      // P0: Randevular — Sıkı alan şeması ve durum geçişi (pending -> completed / credit) doğrulaması
+      match /appointments/{apptId} {
+        allow read: if isShopMember(shopId) && passes2FA(shopId);
+
+        allow create: if hasPermission(shopId, 'canManageAppointments') &&
+          request.resource.data.id == apptId &&
+          request.resource.data.customerName is string &&
+          request.resource.data.customerName.size() > 0 &&
+          request.resource.data.isoDate is string &&
+          request.resource.data.time is string &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.price is number &&
+          request.resource.data.price >= 0 &&
+          !('paymentTxId' in request.resource.data) &&
+          !('creditCustomerId' in request.resource.data);
+
+        allow update: if passes2FA(shopId) && (
+          // 1) İşletme sahibi tüm alanları güncelleyebilir
+          isShopOwner(shopId) ||
+          // 2) Randevu yönetim yetkili personel yalnızca 'pending' randevunun izinli alanlarını düzenleyebilir
+          (
+            hasPermission(shopId, 'canManageAppointments') &&
+            resource.data.status == 'pending' &&
+            request.resource.data.status == 'pending' &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['customerName', 'phone', 'gender', 'service', 'isoDate', 'time', 'price']) &&
+            request.resource.data.customerName is string &&
+            request.resource.data.customerName.size() > 0 &&
+            request.resource.data.isoDate is string &&
+            request.resource.data.time is string &&
+            request.resource.data.price is number &&
+            request.resource.data.price >= 0
+          ) ||
+          // 3) Tahsilat yetkili personel 'pending -> completed' yaparken fiyat/müşteri değiştiremez ve kasa kaydı şarttır
+          (
+            hasPermission(shopId, 'canTakePayment') &&
+            resource.data.status == 'pending' &&
+            request.resource.data.status == 'completed' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'paymentTxId']) &&
+            request.resource.data.paymentTxId == 'tx_appt_' + apptId &&
+            existsAfter(/databases/$(database)/documents/shops/$(shopId)/transactions/$('tx_appt_' + apptId))
+          ) ||
+          // 4) Tahsilat yetkili personel 'pending -> credit' yaparken müşteri bağlantısı ve atomik müşteri güncellemesi şarttır
+          (
+            hasPermission(shopId, 'canTakePayment') &&
+            resource.data.status == 'pending' &&
+            request.resource.data.status == 'credit' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'creditCustomerId']) &&
+            request.resource.data.creditCustomerId is string &&
+            existsAfter(/databases/$(database)/documents/shops/$(shopId)/customers/$(request.resource.data.creditCustomerId))
+          )
+        );
+
+        allow delete: if passes2FA(shopId) && (
+          isShopOwner(shopId) ||
+          (hasPermission(shopId, 'canManageAppointments') && resource.data.status == 'pending')
+        );
+      }
+
+      // P0 & P1: Müşteriler — Borç değişiklikleri yalnızca atomik randevu veya kasa kaydıyla yapılabilir
+      match /customers/{custId} {
+        allow read: if isShopMember(shopId) && passes2FA(shopId);
+
+        allow create: if passes2FA(shopId) &&
+          request.resource.data.debt is number &&
+          request.resource.data.debt >= 0 &&
+          (
+            isShopOwner(shopId) ||
+            // Normal müşteri ekleme: borç mutlaka 0 olmalı
+            (hasPermission(shopId, 'canAddCustomer') && request.resource.data.debt == 0) ||
+            // P1: Personel tarafından yeni müşteriye randevudan veresiyeye aktarma (atomik tutar eşleşmesi)
+            (
+              hasPermission(shopId, 'canTakePayment') &&
+              request.resource.data.creditApptId is string &&
+              custId == 'c_appt_' + request.resource.data.creditApptId &&
+              get(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.creditApptId)).data.status == 'pending' &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.creditApptId)).data.status == 'credit' &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.creditApptId)).data.creditCustomerId == custId &&
+              request.resource.data.debt == get(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.creditApptId)).data.price
+            )
+          );
+
+        allow update: if passes2FA(shopId) && (
+          // 1) İşletme sahibi tüm alanları yönetebilir
+          isShopOwner(shopId) ||
+          // 2) Müşteri bilgisi düzenleme (borç alanına dokunamaz)
+          (
+            hasPermission(shopId, 'canEditCustomer') &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['name', 'phone', 'gender', 'note', 'updatedAt'])
+          ) ||
+          // 3) P0: Borç tahsilatı — borç azalması, aynı atomik işlemdeki kasa kaydı tutarıyla birebir eşleşmeli
+          (
+            hasPermission(shopId, 'canTakePayment') &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['debt', 'lastPaymentTxId', 'updatedAt']) &&
+            request.resource.data.debt is number &&
+            request.resource.data.debt >= 0 &&
+            request.resource.data.debt < resource.data.debt &&
+            request.resource.data.lastPaymentTxId is string &&
+            getAfter(/databases/$(database)/documents/shops/$(shopId)/transactions/$(request.resource.data.lastPaymentTxId)).data.txSource == 'debt_payment' &&
+            getAfter(/databases/$(database)/documents/shops/$(shopId)/transactions/$(request.resource.data.lastPaymentTxId)).data.customerId == custId &&
+            getAfter(/databases/$(database)/documents/shops/$(shopId)/transactions/$(request.resource.data.lastPaymentTxId)).data.amount == (resource.data.debt - request.resource.data.debt)
+          ) ||
+          // 4) P0: Randevudan mevcut müşteriye veresiye aktarma — borç artışı randevu fiyatıyla eşleşmeli
+          (
+            hasPermission(shopId, 'canTakePayment') &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['debt', 'lastCreditApptId', 'updatedAt']) &&
+            request.resource.data.debt is number &&
+            request.resource.data.debt > resource.data.debt &&
+            request.resource.data.lastCreditApptId is string &&
+            get(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.lastCreditApptId)).data.status == 'pending' &&
+            getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.lastCreditApptId)).data.status == 'credit' &&
+            getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.lastCreditApptId)).data.creditCustomerId == custId &&
+            (request.resource.data.debt - resource.data.debt) == get(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.lastCreditApptId)).data.price
+          )
+        );
+
+        allow delete: if isShopOwner(shopId) && passes2FA(shopId);
+      }
+
+      // P0: Kasa hareketleri — Kaynak bazlı sıkı doğrulama (sahte kasa kaydı tamamen engellendi)
+      match /transactions/{txId} {
+        allow read: if hasPermission(shopId, 'canViewCash');
+
+        allow create: if passes2FA(shopId) &&
+          !exists(/databases/$(database)/documents/shops/$(shopId)/transactions/$(txId)) &&
+          request.resource.data.keys().hasAll(['id', 'txSource', 'type', 'title', 'amount', 'day', 'month', 'year', 'dateLabel', 'createdBy']) &&
+          request.resource.data.id == txId &&
+          request.resource.data.title is string &&
+          request.resource.data.title.size() > 0 &&
+          request.resource.data.amount is number &&
+          request.resource.data.amount > 0 &&
+          (
+            // 1) Randevu tahsilatı: Gerçek randevuya bağlı ve tutar işlem öncesi randevu fiyatıyla eşit olmalı
+            (
+              hasPermission(shopId, 'canTakePayment') &&
+              request.resource.data.txSource == 'appointment' &&
+              request.resource.data.type == 'income' &&
+              request.resource.data.appointmentId is string &&
+              txId == 'tx_appt_' + request.resource.data.appointmentId &&
+              get(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.appointmentId)).data.status == 'pending' &&
+              request.resource.data.amount == get(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.appointmentId)).data.price &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.appointmentId)).data.status == 'completed' &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(request.resource.data.appointmentId)).data.paymentTxId == txId
+            ) ||
+            // 2) Veresiye borç tahsilatı: Gerçek müşteriye bağlı ve tutar borç azalışıyla eşit olmalı
+            (
+              hasPermission(shopId, 'canTakePayment') &&
+              request.resource.data.txSource == 'debt_payment' &&
+              request.resource.data.type == 'income' &&
+              request.resource.data.customerId is string &&
+              get(/databases/$(database)/documents/shops/$(shopId)/customers/$(request.resource.data.customerId)).data.debt >= request.resource.data.amount &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/customers/$(request.resource.data.customerId)).data.debt == (get(/databases/$(database)/documents/shops/$(shopId)/customers/$(request.resource.data.customerId)).data.debt - request.resource.data.amount) &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/customers/$(request.resource.data.customerId)).data.lastPaymentTxId == txId
+            ) ||
+            // 3) Manuel gelir/gider: Yalnızca işletme sahibi veya canManageCash yetkili personel (gider sadece sahip)
+            (
+              request.resource.data.txSource == 'manual' &&
+              (
+                (request.resource.data.type == 'income' && hasPermission(shopId, 'canManageCash')) ||
+                (request.resource.data.type == 'expense' && isShopOwner(shopId))
+              )
+            )
+          );
+
+        allow update, delete: if isShopOwner(shopId) && passes2FA(shopId);
+      }
+
+      // Hizmetler & Ürünler
+      match /services/{srvId} {
+        allow read: if isShopMember(shopId) && passes2FA(shopId);
+        allow create, update, delete: if isShopOwner(shopId) && passes2FA(shopId);
+      }
+
+      // P1: İşlem Log Kayıtları — Gerçek UID ve sunucu zaman damgası zorunlu, değiştirilemez ve silinemez
+      match /logs/{logId} {
+        allow read: if isShopOwner(shopId) && passes2FA(shopId);
+        allow create: if isShopMember(shopId) &&
+          passes2FA(shopId) &&
+          request.resource.data.actorUid == request.auth.uid &&
+          request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // İstemci tarafı OTP koleksiyonuna erişim tamamen kapatıldı (yalnızca Cloud Functions Admin SDK erişir)
+      match /otp_requests/{reqId} {
+        allow read, write: if false;
+      }
+    }
+  }
+}

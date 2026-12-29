@@ -126,46 +126,12 @@ try {
 }
 
 // ============================================================================
-// FIREBASE BULUT VERİTABANI YAPILANDIRMASI (dukkanplus-5fde2)
-// ============================================================================
-const MY_FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyCigdjbfwFRQEF9osVofkHtg3K7GvvPNCg',
-  authDomain: 'dukkanplus-5fde2.firebaseapp.com',
-  projectId: 'dukkanplus-5fde2',
-  storageBucket: 'dukkanplus-5fde2.firebasestorage.app',
-  messagingSenderId: '662050361298',
-  appId: '1:662050361298:web:5c33912baed081b825420b',
-  measurementId: 'G-QFGRKQYH7Y'
-};
-
-const firebaseApp = MY_FIREBASE_CONFIG.apiKey
-  ? getApps().length === 0
-    ? initializeApp(MY_FIREBASE_CONFIG)
-    : getApps()[0]
-  : null;
-const db = firebaseApp ? getFirestore(firebaseApp) : null;
-
-// Firebase Authentication (React Native kalıcı oturum ile güvenli kimlik doğrulama)
-let auth = null;
-if (firebaseApp) {
-  try {
-    auth = AsyncStorage
-      ? initializeAuth(firebaseApp, {
-          persistence: getReactNativePersistence(AsyncStorage)
-        })
-      : getAuth(firebaseApp);
-  } catch (_) {
-    auth = getAuth(firebaseApp);
-  }
-}
-
-// ============================================================================
-// SUNUCU TARAFLI OTP DOĞRULAMA YAPILANDIRMASI (Cloud Functions / Backend API)
-// Kod üretimi, süre sınırı, tekrar gönderim limiti ve deneme limiti sunucuda tutulur.
+// SUNUCU TARAFLI OTP VE HESAP SİLME YAPILANDIRMASI (Cloud Functions)
 // ============================================================================
 const OTP_BACKEND_CONFIG = {
-  requestOtpUrl: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/requestOtp', // Örn: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/requestOtp'
-  verifyOtpUrl: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/verifyOtp'   // Örn: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/verifyOtp'
+  requestOtpUrl: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/requestOtp',
+  verifyOtpUrl: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/verifyOtp',
+  deleteAccountUrl: 'https://europe-west1-dukkanplus-5fde2.cloudfunctions.net/deleteAccount'
 };
 
 const isOtpBackendConfigured = () =>
@@ -1384,513 +1350,7 @@ export default function App() {
   };
 
   // ============================================================================
-  // FIREBASE AUTH OTURUM DİNLEYİCİSİ + TEK NOKTADAN DAVET AKTİVASYONU + 2FA
-  // ============================================================================
-  const bootstrapAuthenticatedUser = async (firebaseUser) => {
-    if (!db || !firebaseUser) return;
-    // Yarış durumunu önle: Aynı anda yalnızca bir oturum başlatma akışı çalışabilir
-    if (bootstrapInFlightRef.current) return;
-    bootstrapInFlightRef.current = true;
-
-    try {
-      const emailLower = (firebaseUser.email || '').trim().toLowerCase();
-      let shopId = firebaseUser.uid;
-      let userMapData = null;
-
-      // 1) Önce users/{uid} eşleşmesine bak
-      const userMapSnap = await getDoc(doc(db, 'users', firebaseUser.uid)).catch(() => null);
-      if (userMapSnap && userMapSnap.exists()) {
-        userMapData = userMapSnap.data();
-        if (userMapData.shopId) shopId = userMapData.shopId;
-      } else if (emailLower) {
-        // 2) Bekleyen personel daveti varsa tek atomik transaction ile aktive et
-        const activated = await activateStaffInviteAtomically(firebaseUser, '').catch(() => null);
-        if (activated) {
-          shopId = activated.shopId;
-          userMapData = activated.staff;
-        }
-      }
-
-      // 3) KİLİTLENMEYİ ÖNLEYEN 2FA KONTROLÜ:
-      // Önce security/config belgesini oku; eski işletmelerde yoksa profilin okunması 2FA'ya takılırsa OTP açılır
-      const secSnap = await getDoc(doc(db, 'shops', shopId, 'security', 'config')).catch(
-        () => null
-      );
-      const secConfig = secSnap && secSnap.exists() ? secSnap.data() : null;
-
-      if (secConfig?.twoFactorEnabled) {
-        const mfaOk = await hasValidMfaToken(firebaseUser);
-        if (!mfaOk) {
-          const targetEmail = secConfig.twoFactorTarget || emailLower;
-          setLoggedIn(false);
-          setTwoFactorModal({
-            mode: 'login',
-            step: 'verify',
-            channel: 'email',
-            target: targetEmail,
-            shopId,
-            userMapData,
-            secConfig,
-            challengeId: '',
-            inputCode: '',
-            resendTimer: 0,
-            sending: true,
-            deliveryWarning: ''
-          });
-          await sendTwoFactorCodeInternal({
-            mode: 'login',
-            target: targetEmail,
-            shopId
-          });
-          return;
-        }
-      }
-
-      // 4) 2FA kapalı veya doğrulandıysa işletme profilini yükle ve oturumu aç
-      const loaded = await loadAuthenticatedShopData(firebaseUser, shopId, userMapData, secConfig);
-      if (loaded) {
-        setLoggedIn(true);
-      }
-    } catch (err) {
-      console.warn('Oturum profili yükleme hatası:', err?.message);
-    } finally {
-      bootstrapInFlightRef.current = false;
-    }
-  };
-
-  useEffect(() => {
-    if (!auth) return;
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (!firebaseUser) {
-        setCurrentUserUid('');
-        setLoggedIn(false);
-        setTwoFactorModal(null);
-        setAppointments([]);
-        setCustomers([]);
-        setTransactions([]);
-        setServices([]);
-        setStaffList([]);
-        setActivityLogs([]);
-        return;
-      }
-
-      setCurrentUserUid(firebaseUser.uid);
-
-      // P0 Yarış Durumu Koruması: handleRegister devam ederken onAuthStateChanged paralel çalışmaz
-      if (registerInProgressRef.current) {
-        return;
-      }
-
-      await bootstrapAuthenticatedUser(firebaseUser);
-    });
-    return () => unsub();
-  }, []);
-
-  // Firestore Canlı Veri Dinleyicileri (Yetkiye göre koşullu; boş koleksiyonda yerel liste temizlenir)
-  const canViewCashPerm = isOwner || Boolean(activeStaff?.permissions?.canViewCash);
-
-  useEffect(() => {
-    if (!db || !loggedIn || !businessProfile.shopId) return;
-    const sId = businessProfile.shopId;
-    const unsubs = [];
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'shops', sId, 'appointments'),
-        (snap) => {
-          if (snap.metadata.fromCache && snap.empty) return;
-          setAppointments(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-        },
-        (err) => console.warn('Randevu dinleme hatası:', err.message)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'shops', sId, 'customers'),
-        (snap) => {
-          if (snap.metadata.fromCache && snap.empty) return;
-          setCustomers(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-        },
-        (err) => console.warn('Müşteri dinleme hatası:', err.message)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'shops', sId, 'services'),
-        (snap) => {
-          if (snap.metadata.fromCache && snap.empty) return;
-          setServices(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-        },
-        (err) => console.warn('Hizmet dinleme hatası:', err.message)
-      )
-    );
-
-    // Kasa dinleyicisi yalnızca canViewCash yetkisi olanlar için açılır
-    if (canViewCashPerm) {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'shops', sId, 'transactions'),
-          (snap) => {
-            if (snap.metadata.fromCache && snap.empty) return;
-            setTransactions(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-          },
-          (err) => console.warn('Kasa dinleme hatası:', err.message)
-        )
-      );
-    } else {
-      setTransactions([]);
-    }
-
-    // Log ve tüm ekip dinleyicileri yalnızca işletme sahibi için açılır; personel sadece kendi belgesini dinler
-    if (isOwner) {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'shops', sId, 'logs'),
-          (snap) => {
-            if (snap.metadata.fromCache && snap.empty) return;
-            const list = snap.docs
-              .map((d) => ({ id: d.id, ...d.data() }))
-              .sort((a, b) => (b.id || '').localeCompare(a.id || ''));
-            setActivityLogs(list);
-          },
-          (err) => console.warn('Log dinleme hatası:', err.message)
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'shops', sId, 'staff'),
-          (snap) => {
-            if (snap.metadata.fromCache && snap.empty) return;
-            setStaffList(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-          },
-          (err) => console.warn('Personel dinleme hatası:', err.message)
-        )
-      );
-    } else {
-      setActivityLogs([]);
-      if (currentUserUid) {
-        unsubs.push(
-          onSnapshot(
-            doc(db, 'shops', sId, 'staff', currentUserUid),
-            (snap) => {
-              if (snap.exists()) {
-                setStaffList([{ id: snap.id, ...snap.data() }]);
-              }
-            },
-            (err) => console.warn('Kendi personel yetki dinleme hatası:', err.message)
-          )
-        );
-      }
-    }
-
-    return () => {
-      unsubs.forEach((u) => {
-        try {
-          u();
-        } catch (_) {}
-      });
-    };
-  }, [loggedIn, businessProfile.shopId, isOwner, canViewCashPerm, currentUserUid]);
-
-  // 2FA tekrar gönderme sayacı (60 sn)
-  useEffect(() => {
-    if (!twoFactorModal || !twoFactorModal.resendTimer || twoFactorModal.resendTimer <= 0) return;
-    const timer = setTimeout(() => {
-      setTwoFactorModal((prev) =>
-        prev ? { ...prev, resendTimer: Math.max(0, (prev.resendTimer || 0) - 1) } : null
-      );
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [twoFactorModal?.resendTimer]);
-
-  // ============================================================================
-  // 2 AŞAMALI DOĞRULAMA (SUNUCU TARAFLI OTP + GİRİŞTE ZORUNLU DOĞRULAMA)
-  // ============================================================================
-  const openTwoFactorSetupModal = () => {
-    if (!isOtpBackendConfigured()) {
-      notify(
-        '2FA aktif edilemedi: Önce OTP_BACKEND_CONFIG içindeki sunucu URL adreslerini tanımlayın.'
-      );
-      return;
-    }
-    const defaultTarget = businessProfile.twoFactorTarget || businessProfile.email || '';
-    setTwoFactorModal({
-      mode: 'setup',
-      step: 'channel',
-      channel: 'email',
-      target: defaultTarget,
-      challengeId: '',
-      inputCode: '',
-      resendTimer: 0,
-      sending: false,
-      deliveryWarning: ''
-    });
-  };
-
-  const openTwoFactorDisableModal = async () => {
-    const tgt = businessProfile.twoFactorTarget || businessProfile.email || '';
-    setTwoFactorModal({
-      mode: 'disable',
-      step: 'verify',
-      channel: 'email',
-      target: tgt,
-      challengeId: '',
-      inputCode: '',
-      resendTimer: 0,
-      sending: true,
-      deliveryWarning: ''
-    });
-    await sendTwoFactorCodeInternal({
-      mode: 'disable',
-      target: tgt,
-      shopId: businessProfile.shopId
-    });
-  };
-
-  const sendTwoFactorCodeInternal = async ({ mode, target, shopId }) => {
-    const cleanTarget = (target || '').trim();
-    if (!isValidEmail(cleanTarget)) {
-      notify('Lütfen geçerli bir e-posta adresi girin.');
-      setTwoFactorModal((prev) => (prev ? { ...prev, sending: false } : null));
-      return;
-    }
-
-    setTwoFactorModal((prev) => (prev ? { ...prev, sending: true, deliveryWarning: '' } : null));
-
-    try {
-      const result = await requestServerOtp({
-        target: cleanTarget,
-        purpose: mode,
-        shopId: shopId || businessProfile.shopId
-      });
-
-      setTwoFactorModal((prev) =>
-        prev
-          ? {
-              ...prev,
-              mode,
-              step: 'verify',
-              channel: 'email',
-              target: cleanTarget,
-              challengeId: result.challengeId,
-              inputCode: '',
-              resendTimer: result.cooldownSeconds || 60,
-              sending: false,
-              deliveryWarning: ''
-            }
-          : null
-      );
-      notify('E-posta adresinize 6 haneli doğrulama kodu gönderildi.');
-    } catch (err) {
-      setTwoFactorModal((prev) =>
-        prev ? { ...prev, sending: false, deliveryWarning: err.message } : null
-      );
-      notify('Doğrulama kodu gönderilemedi: ' + err.message);
-    }
-  };
-
-  const handleCloseTwoFactorModal = async () => {
-    const isLoginGate = twoFactorModal?.mode === 'login';
-    setTwoFactorModal(null);
-    if (isLoginGate && auth) {
-      // Giriş 2FA doğrulaması tamamlanmadan kapatılırsa oturumu güvenli şekilde sonlandır
-      await signOut(auth).catch(() => {});
-      setLoggedIn(false);
-      notify('2FA doğrulaması tamamlanmadığı için giriş iptal edildi.');
-    }
-  };
-
-  const handleVerifyTwoFactorCode = async () => {
-    if (!twoFactorModal) return;
-    const entered = (twoFactorModal.inputCode || '').trim();
-    if (entered.length !== 6) {
-      notify('Lütfen 6 haneli doğrulama kodunu eksiksiz girin.');
-      return;
-    }
-
-    setTwoFactorModal((prev) => (prev ? { ...prev, sending: true } : null));
-
-    try {
-      await verifyServerOtp({
-        challengeId: twoFactorModal.challengeId,
-        target: twoFactorModal.target,
-        code: entered,
-        purpose: twoFactorModal.mode,
-        shopId: twoFactorModal.shopId || businessProfile.shopId
-      });
-
-      if (twoFactorModal.mode === 'login') {
-        const currentUser = auth?.currentUser;
-        if (!currentUser) {
-          throw new Error('Aktif oturum bulunamadı, lütfen tekrar giriş yapın.');
-        }
-        // Sunucu doğrulaması sonrası atanan süreli/oturuma bağlı MFA claim'ini almak için token'ı yenile
-        const mfaOk = await hasValidMfaToken(currentUser);
-        if (!mfaOk) {
-          throw new Error('Sunucu MFA oturum doğrulaması alınamadı. Lütfen tekrar deneyin.');
-        }
-        const targetShopId = twoFactorModal.shopId || currentUser.uid;
-        const loaded = await loadAuthenticatedShopData(
-          currentUser,
-          targetShopId,
-          twoFactorModal.userMapData,
-          twoFactorModal.secConfig
-        );
-        if (!loaded) {
-          throw new Error('İşletme profili yüklenemedi.');
-        }
-        setTwoFactorModal(null);
-        setLoggedIn(true);
-        addLog('2FA Giriş Doğrulandı', 'İki aşamalı doğrulama ile oturum açıldı', undefined, targetShopId);
-        notify('Güvenlik doğrulaması başarılı, hoş geldiniz!');
-        return;
-      }
-
-      if (twoFactorModal.mode === 'setup') {
-        const secPayload = {
-          twoFactorEnabled: true,
-          twoFactorChannel: 'email',
-          twoFactorTarget: twoFactorModal.target,
-          updatedAt: formatNowLabel()
-        };
-        const res = await cloudWrite(() =>
-          setDoc(doc(db, 'shops', businessProfile.shopId, 'security', 'config'), secPayload, {
-            merge: true
-          })
-        );
-        if (!res.ok) {
-          notify('2FA ayarı buluta kaydedilemedi: ' + res.error);
-          setTwoFactorModal((prev) => (prev ? { ...prev, sending: false } : null));
-          return;
-        }
-        setBusinessProfile((prev) => ({
-          ...prev,
-          twoFactorEnabled: true,
-          twoFactorChannel: 'email',
-          twoFactorTarget: twoFactorModal.target
-        }));
-        addLog(
-          '2FA Aktif Edildi',
-          'E-Posta (' + maskContact('email', twoFactorModal.target) + ') ile 2 aşamalı doğrulama açıldı'
-        );
-        setTwoFactorModal(null);
-        notify('2 Aşamalı Doğrulama başarıyla aktif edildi!');
-        return;
-      }
-
-      if (twoFactorModal.mode === 'disable') {
-        const secPayload = {
-          twoFactorEnabled: false,
-          twoFactorChannel: 'email',
-          twoFactorTarget: businessProfile.twoFactorTarget || businessProfile.email || '',
-          updatedAt: formatNowLabel()
-        };
-        const res = await cloudWrite(() =>
-          setDoc(doc(db, 'shops', businessProfile.shopId, 'security', 'config'), secPayload, {
-            merge: true
-          })
-        );
-        if (!res.ok) {
-          notify('2FA kapatma ayarı buluta kaydedilemedi: ' + res.error);
-          setTwoFactorModal((prev) => (prev ? { ...prev, sending: false } : null));
-          return;
-        }
-        setBusinessProfile((prev) => ({ ...prev, twoFactorEnabled: false }));
-        addLog('2FA Kapatıldı', '2 aşamalı doğrulama kapatıldı');
-        setTwoFactorModal(null);
-        notify('2 Aşamalı Doğrulama kapatıldı.');
-      }
-    } catch (err) {
-      setTwoFactorModal((prev) => (prev ? { ...prev, sending: false } : null));
-      notify(err.message || 'Doğrulama başarısız.');
-    }
-  };
-
-  // ============================================================================
-  // FIREBASE AUTH ŞİFRE SIFIRLAMA / DEĞİŞTİRME AKIŞI
-  // ============================================================================
-  const openForgotPasswordModal = () => {
-    setPasswordFlow({
-      mode: 'forgot',
-      targetContact: loginIdentifier.includes('@') ? loginIdentifier : '',
-      currentPassword: '',
-      newPassword: '',
-      confirmPassword: '',
-      submitting: false
-    });
-  };
-
-  const openPasswordChangeModal = () => {
-    setPasswordFlow({
-      mode: 'change',
-      targetContact: auth?.currentUser?.email || businessProfile.email || '',
-      currentPassword: '',
-      newPassword: '',
-      confirmPassword: '',
-      submitting: false
-    });
-  };
-
-  const handlePasswordFlowSubmit = async () => {
-    if (!passwordFlow || !auth) return;
-
-    if (passwordFlow.mode === 'forgot') {
-      const email = (passwordFlow.targetContact || '').trim().toLowerCase();
-      if (!isValidEmail(email)) {
-        notify('Lütfen kayıtlı e-posta adresinizi girin.');
-        return;
-      }
-      setPasswordFlow((prev) => (prev ? { ...prev, submitting: true } : null));
-      try {
-        await sendPasswordResetEmail(auth, email);
-        setPasswordFlow(null);
-        notify('Şifre sıfırlama bağlantısı e-posta adresinize gönderildi!');
-      } catch (err) {
-        setPasswordFlow((prev) => (prev ? { ...prev, submitting: false } : null));
-        notify('Şifre sıfırlama gönderilemedi: ' + (err?.message || 'Bilinmeyen hata'));
-      }
-      return;
-    }
-
-    const curPass = (passwordFlow.currentPassword || '').trim();
-    const np = (passwordFlow.newPassword || '').trim();
-    const cp = (passwordFlow.confirmPassword || '').trim();
-    if (!curPass) {
-      notify('Lütfen mevcut şifrenizi girin.');
-      return;
-    }
-    if (np.length < 6) {
-      notify('Yeni şifre en az 6 karakter olmalıdır.');
-      return;
-    }
-    if (np !== cp) {
-      notify('Girdiğiniz yeni şifreler eşleşmiyor.');
-      return;
-    }
-    const user = auth.currentUser;
-    if (!user || !user.email) {
-      notify('Aktif oturum bulunamadı. Lütfen tekrar giriş yapın.');
-      return;
-    }
-
-    setPasswordFlow((prev) => (prev ? { ...prev, submitting: true } : null));
-    try {
-      const cred = EmailAuthProvider.credential(user.email, curPass);
-      await reauthenticateWithCredential(user, cred);
-      await updatePassword(user, np);
-      addLog('Şifre Güncellendi', 'Firebase Authentication şifresi yenilendi');
-      setPasswordFlow(null);
-      notify('Şifreniz başarıyla güncellendi!');
-    } catch (err) {
-      setPasswordFlow((prev) => (prev ? { ...prev, submitting: false } : null));
-      notify('Şifre güncellenemedi: Mevcut şifre hatalı veya oturum süresi dolmuş.');
-    }
-  };
-
-  // ============================================================================
-  // HESABIMI KALICI OLARAK SİL (Yalnızca işletme sahibi tüm dükkanı silebilir)
+  // HESABIMI KALICI OLARAK SİL (Sunucu taraflı tam temizlik: logs, security, otp, invites + Auth)
   // ============================================================================
   const handleConfirmDeleteAccount = async () => {
     const enteredPass = (deleteAccountPassword || '').trim();
@@ -1903,34 +1363,35 @@ export default function App() {
       notify('Aktif oturum bulunamadı.');
       return;
     }
+    if (!OTP_BACKEND_CONFIG.deleteAccountUrl) {
+      notify('Hesap silme servisi yapılandırılmadı.');
+      return;
+    }
 
     setIsDeletingAccount(true);
-    const sId = businessProfile.shopId;
 
     try {
+      // 1) Şifre ile yeniden kimlik doğrulama (sunucu son 10 dk auth_time kontrolü yapar)
       const cred = EmailAuthProvider.credential(user.email, enteredPass);
       await reauthenticateWithCredential(user, cred);
 
-      if (db && sId && isOwner) {
-        const subCollections = ['appointments', 'customers', 'transactions', 'services', 'staff'];
-        for (const sub of subCollections) {
-          try {
-            const snap = await getDocs(collection(db, 'shops', sId, sub));
-            for (const d of snap.docs) {
-              await deleteDoc(doc(db, 'shops', sId, sub, d.id));
-            }
-          } catch (_) {}
-        }
-        try {
-          await deleteDoc(doc(db, 'shops', sId));
-          await deleteDoc(doc(db, 'users', user.uid));
-        } catch (_) {}
-      } else if (db) {
-        await deleteDoc(doc(db, 'users', user.uid)).catch(() => {});
+      // 2) Taze ID token al ve sunucu taraflı tam silme uç noktasını çağır
+      const freshToken = await user.getIdToken(true);
+      const res = await fetch(OTP_BACKEND_CONFIG.deleteAccountUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + freshToken
+        },
+        body: JSON.stringify({ shopId: businessProfile.shopId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.deleted) {
+        throw new Error(data.message || 'Sunucu hesap silme işlemi tamamlanamadı.');
       }
 
-      await deleteUser(user);
-
+      // 3) Yerel oturumu ve bellekteki tüm verileri temizle
+      await signOut(auth).catch(() => {});
       setIsDeleteAccountModalOpen(false);
       setDeleteAccountPassword('');
       setLoggedIn(false);
@@ -1940,9 +1401,10 @@ export default function App() {
       setTransactions([]);
       setServices([]);
       setActivityLogs([]);
-      notify('Hesabınız ve tüm verileriniz kalıcı olarak silindi.');
+      setStaffList([]);
+      notify('Hesabınız ve tüm verileriniz sunucudan kalıcı olarak silindi.');
     } catch (err) {
-      notify('Hesap silinemedi: Şifre hatalı veya yetki sorunu (' + (err?.code || err?.message) + ')');
+      notify('Hesap silinemedi: ' + (err?.message || err?.code || 'Şifre hatalı'));
     } finally {
       setIsDeletingAccount(false);
     }
@@ -2859,27 +2321,98 @@ export default function App() {
       notify('Kasa hareketi düzenleme yalnızca işletme sahibine aittir.');
       return;
     }
+    if (tx.txSource === 'appointment' || tx.txSource === 'debt_payment') {
+      notify(
+        'Randevu veya veresiye bağlantılı tahsilatlar doğrudan düzenlenemez; tutarlılık için silip yeniden işleyin.'
+      );
+      return;
+    }
     setEditingTxId(tx.id);
     setTxForm({ title: tx.title || '', amount: String(tx.amount || '') });
     setTxModalType(tx.type || 'income');
   };
 
+  // P1: Bağlantılı kasa kayıtlarını (randevu / veresiye tahsilatı) ilişkili kayıtla atomik ters işlemle sil
   const handleDeleteTx = async (tx) => {
     if (!isOwner) {
       notify('Kasa hareketi silme yalnızca işletme sahibine aittir.');
       return;
     }
-    const res = await cloudWrite(() =>
-      deleteDoc(doc(db, 'shops', businessProfile.shopId, 'transactions', tx.id))
-    );
-    if (!res.ok) {
-      notify('Kasa işlemi silinemedi: ' + res.error);
+    if (!db || !businessProfile.shopId) {
+      notify('Bulut bağlantısı olmadan işlem yapılamaz.');
       return;
     }
-    pushUndoAction({ type: 'delete_tx', label: 'Kasa İşlemi Silme', prevTx: { ...tx } });
-    setTransactions((prev) => prev.filter((item) => item.id !== tx.id));
-    addLog('Kasa İşlemi Silindi', tx.title + ' • ₺' + tx.amount);
-    notify('Kasa işlemi silindi.');
+
+    const sId = businessProfile.shopId;
+    const txRef = doc(db, 'shops', sId, 'transactions', tx.id);
+
+    try {
+      if (tx.txSource === 'appointment' && tx.appointmentId) {
+        const apptRef = doc(db, 'shops', sId, 'appointments', tx.appointmentId);
+        let prevAppt = null;
+
+        await runTransaction(db, async (transaction) => {
+          const apptSnap = await transaction.get(apptRef);
+          if (apptSnap.exists()) {
+            prevAppt = { id: apptSnap.id, ...apptSnap.data() };
+            transaction.update(apptRef, { status: 'pending', paymentTxId: '' });
+          }
+          transaction.delete(txRef);
+        });
+
+        setTransactions((prev) => prev.filter((item) => item.id !== tx.id));
+        if (prevAppt) {
+          setAppointments((prev) =>
+            prev.map((a) =>
+              a.id === tx.appointmentId ? { ...a, status: 'pending', paymentTxId: '' } : a
+            )
+          );
+        }
+        addLog('Randevu Tahsilatı İptal Edildi', tx.title + ' • ₺' + tx.amount);
+        notify('Kasa kaydı silindi ve ilişkili randevu tekrar bekleyen durumuna alındı.');
+        return;
+      }
+
+      if (tx.txSource === 'debt_payment' && tx.customerId) {
+        const custRef = doc(db, 'shops', sId, 'customers', tx.customerId);
+        const restoredAmount = Number(tx.amount) || 0;
+        let nextDebt = 0;
+
+        await runTransaction(db, async (transaction) => {
+          const custSnap = await transaction.get(custRef);
+          if (custSnap.exists()) {
+            const curDebt = Number(custSnap.data().debt) || 0;
+            nextDebt = curDebt + restoredAmount;
+            transaction.update(custRef, {
+              debt: nextDebt,
+              updatedAt: formatNowLabel()
+            });
+          }
+          transaction.delete(txRef);
+        });
+
+        setTransactions((prev) => prev.filter((item) => item.id !== tx.id));
+        setCustomers((prev) =>
+          prev.map((c) => (c.id === tx.customerId ? { ...c, debt: nextDebt } : c))
+        );
+        addLog('Veresiye Tahsilatı İptal Edildi', tx.title + ' • ₺' + restoredAmount);
+        notify('Kasa kaydı silindi ve ₺' + restoredAmount + ' müşterinin borcuna geri eklendi.');
+        return;
+      }
+
+      // Manuel gelir/gider kaydı: doğrudan silinir ve geri alma yığınına eklenir
+      const res = await cloudWrite(() => deleteDoc(txRef));
+      if (!res.ok) {
+        notify('Kasa işlemi silinemedi: ' + res.error);
+        return;
+      }
+      pushUndoAction({ type: 'delete_tx', label: 'Kasa İşlemi Silme', prevTx: { ...tx } });
+      setTransactions((prev) => prev.filter((item) => item.id !== tx.id));
+      addLog('Kasa İşlemi Silindi', tx.title + ' • ₺' + tx.amount);
+      notify('Kasa işlemi silindi.');
+    } catch (err) {
+      notify('Kasa işlemi silinemedi: ' + (err?.message || 'Bilinmeyen hata'));
+    }
   };
 
   const handleTxSubmit = async () => {

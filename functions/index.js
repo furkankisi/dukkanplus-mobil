@@ -1,17 +1,14 @@
 /* eslint-disable */
 /**
- * DükkanPlus — Sunucu Taraflı 2FA (OTP) Firebase Cloud Functions
+ * DükkanPlus — Sunucu Taraflı 2FA (OTP) ve Tam Hesap Silme Cloud Functions
  *
- * Kurulum (Firebase CLI ile):
- *   1) firebase init functions (JavaScript seç)
- *   2) functions klasöründe: npm install nodemailer
- *   3) Ortam değişkenlerini ayarla:
- *      firebase functions:secrets:set SMTP_USER
- *      firebase functions:secrets:set SMTP_PASS
- *      firebase functions:secrets:set OTP_PEPPER
- *   4) Bu dosyayı functions/index.js olarak kaydet ve dağıt:
- *      firebase deploy --only functions
- *   5) Çıkan requestOtp ve verifyOtp URL'lerini App.js içindeki OTP_BACKEND_CONFIG'e yapıştır.
+ * Dağıtım:
+ *   firebase deploy --only functions,firestore:rules
+ *
+ * Gerekli Gizli Anahtarlar (Secrets):
+ *   firebase functions:secrets:set SMTP_USER
+ *   firebase functions:secrets:set SMTP_PASS
+ *   firebase functions:secrets:set OTP_PEPPER
  */
 
 const crypto = require('crypto');
@@ -28,10 +25,15 @@ const SMTP_PASS = defineSecret('SMTP_PASS');
 const OTP_PEPPER = defineSecret('OTP_PEPPER');
 
 const REGION = 'europe-west1';
-const OTP_TTL_MS = 5 * 60 * 1000;          // Kod geçerlilik süresi: 5 dakika
-const RESEND_COOLDOWN_MS = 60 * 1000;      // Tekrar gönderim bekleme süresi: 60 saniye
-const MAX_VERIFY_ATTEMPTS = 5;             // Maksimum yanlış deneme hakkı
+const OTP_TTL_MS = 5 * 60 * 1000;               // Kod geçerlilik süresi: 5 dakika
+const RESEND_COOLDOWN_MS = 60 * 1000;           // Tekrar gönderim bekleme süresi: 60 saniye
+const MAX_VERIFY_ATTEMPTS = 5;                  // Maksimum yanlış deneme hakkı
 const MFA_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // Doğrulanmış oturum süresi: 12 saat
+
+// Kötüye kullanım koruması (P1): 15 dakikalık pencere içinde e-posta ve IP sınırları
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+const MAX_OTP_PER_EMAIL_WINDOW = 6;
+const MAX_OTP_PER_IP_WINDOW = 15;
 
 // Firebase ID Token doğrulama yardımcısı
 async function verifyBearerToken(req) {
@@ -43,7 +45,52 @@ async function verifyBearerToken(req) {
   return admin.auth().verifyIdToken(idToken, true);
 }
 
-// Kullanıcının belirtilen işletmenin sahibi veya aktif personeli olduğunu doğrular
+// İstemci IP adresini güvenli şekilde çıkarır ve hash'ler (açık IP saklamamak için)
+function getClientIpHash(req, pepper) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const rawIp = forwarded || req.ip || 'unknown';
+  return crypto.createHmac('sha256', pepper).update(`ip:${rawIp}`).digest('hex').slice(0, 32);
+}
+
+// E-posta adresini rate-limit anahtarı için hash'ler
+function getEmailHash(email, pepper) {
+  return crypto
+    .createHmac('sha256', pepper)
+    .update(`email:${String(email).trim().toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+// Atomik rate-limit sayacı (IP ve E-posta bazlı genel kötüye kullanım koruması)
+async function assertRateLimit(bucketId, maxRequests, windowMs, errorMessage) {
+  const ref = db.doc(`_server_rate_limits/${bucketId}`);
+  const nowMs = Date.now();
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      tx.set(ref, { count: 1, windowStartMs: nowMs, updatedAtMs: nowMs });
+      return;
+    }
+    const data = snap.data() || {};
+    const windowStart = Number(data.windowStartMs) || 0;
+    const count = Number(data.count) || 0;
+
+    if (nowMs - windowStart >= windowMs) {
+      tx.set(ref, { count: 1, windowStartMs: nowMs, updatedAtMs: nowMs });
+      return;
+    }
+    if (count >= maxRequests) {
+      const waitMin = Math.max(1, Math.ceil((windowMs - (nowMs - windowStart)) / 60000));
+      const err = new Error(`${errorMessage} (${waitMin} dk sonra tekrar deneyin.)`);
+      err.statusCode = 429;
+      throw err;
+    }
+    tx.update(ref, { count: count + 1, updatedAtMs: nowMs });
+  });
+}
+
+// Kullanıcının belirtilen işletmenin sahibi veya AKTİF personeli olduğunu doğrular
 async function assertShopMembership(uid, shopId) {
   if (!shopId || typeof shopId !== 'string') {
     throw new Error('Geçersiz işletme kimliği.');
@@ -57,13 +104,17 @@ async function assertShopMembership(uid, shopId) {
 
   const staffSnap = await db.doc(`shops/${shopId}/staff/${uid}`).get();
   if (staffSnap.exists) {
+    const staffData = staffSnap.data() || {};
+    if (staffData.active === false || staffData.status === 'disabled') {
+      throw new Error('Personel hesabınız pasifleştirildiği için işlem yapılamaz.');
+    }
     return { isOwner: false };
   }
 
-  throw new Error('Bu işletme için OTP işlemi yapma yetkiniz yok.');
+  throw new Error('Bu işletme için işlem yapma yetkiniz yok.');
 }
 
-// OTP kodunu kriptografik olarak güvenli SHA-256 hash ile özetler (Firestore'a asla açık kod yazılmaz)
+// OTP kodunu kriptografik olarak güvenli SHA-256 HMAC ile özetler
 function hashOtp(code, challengeId, pepper) {
   return crypto
     .createHmac('sha256', pepper)
@@ -74,6 +125,17 @@ function hashOtp(code, challengeId, pepper) {
 // 6 haneli kriptografik rastgele OTP üretir
 function generateSecureOtp() {
   return String(crypto.randomInt(100000, 1000000));
+}
+
+// Zorunlu OTP_PEPPER doğrulaması (boş veya çok kısa ise kesinlikle reddeder)
+function requireOtpPepper() {
+  const pepper = String(OTP_PEPPER.value() || '').trim();
+  if (!pepper || pepper.length < 8) {
+    const err = new Error('Sunucu OTP güvenlik anahtarı (OTP_PEPPER) eksik veya geçersiz.');
+    err.statusCode = 500;
+    throw err;
+  }
+  return pepper;
 }
 
 // ============================================================================
@@ -87,6 +149,13 @@ exports.requestOtp = onRequest(
     }
 
     try {
+      const otpPepper = requireOtpPepper();
+      const smtpUser = String(SMTP_USER.value() || '').trim();
+      const smtpPass = String(SMTP_PASS.value() || '').replace(/\s+/g, '');
+      if (!smtpUser || !smtpPass) {
+        return res.status(500).json({ message: 'Sunucu SMTP ayarları eksik.' });
+      }
+
       const decoded = await verifyBearerToken(req);
       const uid = decoded.uid;
       const { shopId, purpose, target } = req.body || {};
@@ -97,7 +166,9 @@ exports.requestOtp = onRequest(
 
       const membership = await assertShopMembership(uid, shopId);
       if ((purpose === 'setup' || purpose === 'disable') && !membership.isOwner) {
-        return res.status(403).json({ message: '2FA ayarlarını yalnızca işletme sahibi değiştirebilir.' });
+        return res
+          .status(403)
+          .json({ message: '2FA ayarlarını yalnızca işletme sahibi değiştirebilir.' });
       }
 
       // Hedef e-postayı sunucu tarafından doğrula
@@ -115,7 +186,23 @@ exports.requestOtp = onRequest(
         return res.status(400).json({ message: 'Doğrulama için geçerli e-posta bulunamadı.' });
       }
 
-      // Rate-limit kontrolü (60 sn içinde tekrar gönderimi engelle)
+      // P1: IP ve E-posta bazlı genel kötüye kullanım koruması
+      const ipHash = getClientIpHash(req, otpPepper);
+      const emailHash = getEmailHash(resolvedEmail, otpPepper);
+      await assertRateLimit(
+        `otp_ip_${ipHash}`,
+        MAX_OTP_PER_IP_WINDOW,
+        RATE_WINDOW_MS,
+        'Çok fazla doğrulama isteği gönderildi.'
+      );
+      await assertRateLimit(
+        `otp_email_${emailHash}`,
+        MAX_OTP_PER_EMAIL_WINDOW,
+        RATE_WINDOW_MS,
+        'Bu e-posta adresine çok fazla kod gönderildi.'
+      );
+
+      // UID bazlı 60 sn tekrar gönderim kontrolü
       const otpDocRef = db.doc(`shops/${shopId}/otp_requests/${uid}`);
       const existingSnap = await otpDocRef.get();
       const nowMs = Date.now();
@@ -132,18 +219,30 @@ exports.requestOtp = onRequest(
         }
       }
 
-      const smtpUser = String(SMTP_USER.value() || '').trim();
-      const smtpPass = String(SMTP_PASS.value() || '').replace(/\s+/g, '');
-      const otpPepper = String(OTP_PEPPER.value() || '').trim();
-
-      if (!smtpUser || !smtpPass) {
-        return res.status(500).json({ message: 'Sunucu SMTP ayarları eksik.' });
-      }
-
       const challengeId = crypto.randomBytes(16).toString('hex');
       const plainOtp = generateSecureOtp();
       const otpHash = hashOtp(plainOtp, challengeId, otpPepper);
 
+      // P0: Önce e-postayı gönder; SMTP başarısız olursa Firestore'a yazma (kullanıcı 60 sn kilitlenmez)
+      const transporter = nodemailer.createTransport({
+        host: 'smtp.gmail.com',
+        port: 465,
+        secure: true,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass
+        }
+      });
+
+      // P0: Doğrulama kodu konu başlığında (subject) yer almaz (bildirim önizlemesinde sızmaz)
+      await transporter.sendMail({
+        from: `"DükkanPlus Güvenlik" <${smtpUser}>`,
+        to: resolvedEmail,
+        subject: 'DükkanPlus Güvenlik Doğrulama Kodunuz',
+        text: `Merhaba,\n\nDükkanPlus hesabınız için tek kullanımlık 6 haneli doğrulama kodunuz:\n\n${plainOtp}\n\nBu kod 5 dakika geçerlidir. İşlemi siz başlatmadıysanız bu e-postayı dikkate almayın.`
+      });
+
+      // E-posta başarıyla gönderildikten sonra hash'li OTP kaydını Firestore'a yaz
       await otpDocRef.set({
         challengeId,
         uid,
@@ -157,37 +256,20 @@ exports.requestOtp = onRequest(
         expiresAtMs: nowMs + OTP_TTL_MS
       });
 
-      // E-posta gönderimi (Gmail SMTP SSL - gizli boşluk ve satır sonu temizlenmiş)
-      const transporter = nodemailer.createTransport({
-        host: 'smtp.gmail.com',
-        port: 465,
-        secure: true,
-        auth: {
-          user: smtpUser,
-          pass: smtpPass
-        }
-      });
-
-      await transporter.sendMail({
-        from: `"DükkanPlus Güvenlik" <${smtpUser}>`,
-        to: resolvedEmail,
-        subject: `DükkanPlus Doğrulama Kodunuz: ${plainOtp}`,
-        text: `Merhaba,\n\nDükkanPlus hesabınız için tek kullanımlık 6 haneli doğrulama kodunuz: ${plainOtp}\n\nBu kod 5 dakika geçerlidir. İşlemi siz başlatmadıysanız bu e-postayı dikkate almayın.`
-      });
-
       return res.status(200).json({
         challengeId,
         cooldownSeconds: Math.floor(RESEND_COOLDOWN_MS / 1000)
       });
     } catch (err) {
       console.error('requestOtp hatası:', err);
-      return res.status(401).json({ message: err.message || 'Doğrulama kodu oluşturulamadı.' });
+      const status = err.statusCode || 401;
+      return res.status(status).json({ message: err.message || 'Doğrulama kodu oluşturulamadı.' });
     }
   }
 );
 
 // ============================================================================
-// 2. ENDPOINT: verifyOtp — Kodu Doğrular ve Mevcut Claim'leri Koruyarak MFA Atar
+// 2. ENDPOINT: verifyOtp — Atomik Transaction ile Kodu Doğrular ve MFA Atar
 // ============================================================================
 exports.verifyOtp = onRequest(
   { region: REGION, secrets: [OTP_PEPPER], cors: true },
@@ -197,6 +279,7 @@ exports.verifyOtp = onRequest(
     }
 
     try {
+      const otpPepper = requireOtpPepper();
       const decoded = await verifyBearerToken(req);
       const uid = decoded.uid;
       const { challengeId, code, purpose, shopId } = req.body || {};
@@ -208,49 +291,70 @@ exports.verifyOtp = onRequest(
       await assertShopMembership(uid, shopId);
 
       const otpDocRef = db.doc(`shops/${shopId}/otp_requests/${uid}`);
-      const otpSnap = await otpDocRef.get();
-
-      if (!otpSnap.exists) {
-        return res.status(400).json({ message: 'Aktif doğrulama kodu bulunamadı.' });
-      }
-
-      const data = otpSnap.data();
       const nowMs = Date.now();
 
-      if (data.used) {
-        return res.status(400).json({ message: 'Bu doğrulama kodu daha önce kullanılmış.' });
-      }
-      if (data.challengeId !== challengeId || data.purpose !== purpose || data.shopId !== shopId) {
-        return res.status(400).json({ message: 'Doğrulama oturumu eşleşmiyor.' });
-      }
-      if (nowMs > data.expiresAtMs) {
-        await otpDocRef.delete();
-        return res.status(400).json({ message: 'Doğrulama kodunun süresi dolmuş.' });
-      }
-      if ((data.attempts || 0) >= MAX_VERIFY_ATTEMPTS) {
-        await otpDocRef.delete();
-        return res.status(429).json({ message: 'Maksimum deneme sınırı aşıldı. Yeni kod isteyin.' });
+      // P0: Deneme sayısı artırımı ve tek kullanımlık silme işlemi atomik transaction içinde yapılır
+      const txResult = await db.runTransaction(async (tx) => {
+        const otpSnap = await tx.get(otpDocRef);
+        if (!otpSnap.exists) {
+          return { ok: false, status: 400, message: 'Aktif doğrulama kodu bulunamadı.' };
+        }
+
+        const data = otpSnap.data();
+        if (data.used) {
+          return { ok: false, status: 400, message: 'Bu doğrulama kodu daha önce kullanılmış.' };
+        }
+        if (data.challengeId !== challengeId || data.purpose !== purpose || data.shopId !== shopId) {
+          return { ok: false, status: 400, message: 'Doğrulama oturumu eşleşmiyor.' };
+        }
+        if (nowMs > data.expiresAtMs) {
+          tx.delete(otpDocRef);
+          return { ok: false, status: 400, message: 'Doğrulama kodunun süresi dolmuş.' };
+        }
+
+        const currentAttempts = Number(data.attempts) || 0;
+        if (currentAttempts >= MAX_VERIFY_ATTEMPTS) {
+          tx.delete(otpDocRef);
+          return {
+            ok: false,
+            status: 429,
+            message: 'Maksimum deneme sınırı aşıldı. Yeni kod isteyin.'
+          };
+        }
+
+        const expectedHash = Buffer.from(data.otpHash, 'hex');
+        const actualHash = Buffer.from(
+          hashOtp(String(code).trim(), challengeId, otpPepper),
+          'hex'
+        );
+        const isMatch =
+          expectedHash.length === actualHash.length &&
+          crypto.timingSafeEqual(expectedHash, actualHash);
+
+        if (!isMatch) {
+          const nextAttempts = currentAttempts + 1;
+          if (nextAttempts >= MAX_VERIFY_ATTEMPTS) {
+            tx.delete(otpDocRef);
+            return {
+              ok: false,
+              status: 429,
+              message: 'Maksimum deneme sınırı aşıldı. Yeni kod isteyin.'
+            };
+          }
+          tx.update(otpDocRef, { attempts: nextAttempts });
+          return { ok: false, status: 400, message: 'Doğrulama kodu hatalı.' };
+        }
+
+        // Eşleşme başarılı: Kodu atomik olarak sil (tekrar kullanılamaz)
+        tx.delete(otpDocRef);
+        return { ok: true };
+      });
+
+      if (!txResult.ok) {
+        return res.status(txResult.status).json({ message: txResult.message });
       }
 
-      const otpPepper = String(OTP_PEPPER.value() || '').trim();
-      const expectedHash = Buffer.from(data.otpHash, 'hex');
-      const actualHash = Buffer.from(
-        hashOtp(String(code).trim(), challengeId, otpPepper),
-        'hex'
-      );
-      const isMatch =
-        expectedHash.length === actualHash.length &&
-        crypto.timingSafeEqual(expectedHash, actualHash);
-
-      if (!isMatch) {
-        await otpDocRef.update({ attempts: (data.attempts || 0) + 1 });
-        return res.status(400).json({ message: 'Doğrulama kodu hatalı.' });
-      }
-
-      // Kodu tek kullanımlık olarak işaretle ve sil
-      await otpDocRef.delete();
-
-      // Mevcut custom claim'leri koruyarak sunucu tarafında süreli & oturuma bağlı MFA claim'i ata
+      // Mevcut custom claim'leri koruyarak süreli & oturuma bağlı MFA claim'i ata
       const userRecord = await admin.auth().getUser(uid);
       const existingClaims = userRecord.customClaims || {};
 
@@ -266,7 +370,83 @@ exports.verifyOtp = onRequest(
       });
     } catch (err) {
       console.error('verifyOtp hatası:', err);
-      return res.status(401).json({ message: err.message || 'Doğrulama işlemi başarısız.' });
+      const status = err.statusCode || 401;
+      return res.status(status).json({ message: err.message || 'Doğrulama işlemi başarısız.' });
     }
   }
 );
+
+// ============================================================================
+// 3. ENDPOINT: deleteAccount — Sunucu Taraflı Tam İşletme & Hesap Silme (P0)
+// ============================================================================
+exports.deleteAccount = onRequest({ region: REGION, cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ message: 'Sadece POST isteği desteklenir.' });
+  }
+
+  try {
+    const decoded = await verifyBearerToken(req);
+    const uid = decoded.uid;
+
+    // Yakın zamanda yeniden kimlik doğrulaması yapıldığını doğrula (son 10 dk)
+    const authTimeMs = (Number(decoded.auth_time) || 0) * 1000;
+    if (!authTimeMs || Date.now() - authTimeMs > 10 * 60 * 1000) {
+      return res.status(403).json({
+        message: 'Güvenlik nedeniyle şifrenizi tekrar doğrulamanız gerekiyor.'
+      });
+    }
+
+    const userMapRef = db.doc(`users/${uid}`);
+    const userMapSnap = await userMapRef.get();
+    const shopId = (userMapSnap.exists && userMapSnap.data().shopId) || uid;
+
+    const shopRef = db.doc(`shops/${shopId}`);
+    const shopSnap = await shopRef.get();
+    const isOwner =
+      uid === shopId || (shopSnap.exists && shopSnap.data().ownerUid === uid);
+
+    if (isOwner) {
+      // 1) İşletmeye ait bekleyen tüm personel davetlerini sil (staff_invites)
+      const invitesSnap = await db
+        .collection('staff_invites')
+        .where('shopId', '==', shopId)
+        .get();
+      if (!invitesSnap.empty) {
+        const batch = db.batch();
+        invitesSnap.docs.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+
+      // 2) İşletmenin personellerine ait users/{staffUid} eşleşmelerini temizle
+      const staffSnap = await db.collection(`shops/${shopId}/staff`).get();
+      if (!staffSnap.empty) {
+        const batch = db.batch();
+        staffSnap.docs.forEach((d) => {
+          batch.delete(db.doc(`users/${d.id}`));
+        });
+        await batch.commit();
+      }
+
+      // 3) İşletme belgesini ve TÜM alt koleksiyonlarını (appointments, customers,
+      // transactions, services, staff, logs, security, otp_requests) özyinelemeli sil
+      await db.recursiveDelete(shopRef);
+    } else {
+      // Personel kendi hesabını siliyorsa sadece kendi personel kaydını ve users/{uid} belgesini sil
+      await db.doc(`shops/${shopId}/staff/${uid}`).delete().catch(() => {});
+      await db.doc(`shops/${shopId}/otp_requests/${uid}`).delete().catch(() => {});
+    }
+
+    // Kullanıcının kendi users/{uid} eşleşmesini sil
+    await userMapRef.delete().catch(() => {});
+
+    // Son adım: Firebase Authentication hesabını sunucu tarafından kalıcı sil
+    await admin.auth().deleteUser(uid);
+
+    return res.status(200).json({ deleted: true });
+  } catch (err) {
+    console.error('deleteAccount hatası:', err);
+    return res
+      .status(err.statusCode || 500)
+      .json({ message: err.message || 'Hesap silme işlemi tamamlanamadı.' });
+  }
+});
