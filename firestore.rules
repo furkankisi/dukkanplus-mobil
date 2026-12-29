@@ -21,13 +21,15 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/shops/$(shopId)/staff/$(request.auth.uid));
     }
 
-    // Kullanıcının bu işletmenin personeli olup olmadığını doğrular
+    // P0: Kullanıcının bu işletmenin AKTİF personeli olup olmadığını doğrular (pasif personel engellenir)
     function isShopStaff(shopId) {
       return isSignedIn() &&
-        exists(/databases/$(database)/documents/shops/$(shopId)/staff/$(request.auth.uid));
+        exists(/databases/$(database)/documents/shops/$(shopId)/staff/$(request.auth.uid)) &&
+        staffDoc(shopId).data.active != false &&
+        staffDoc(shopId).data.status != 'disabled';
     }
 
-    // İşletme üyesi (Sahip veya Personel) kontrolü
+    // İşletme üyesi (Sahip veya Aktif Personel) kontrolü
     function isShopMember(shopId) {
       return isShopOwner(shopId) || isShopStaff(shopId);
     }
@@ -139,17 +141,15 @@ service cloud.firestore {
       allow delete: if isSignedIn() && request.auth.uid == uid;
     }
 
-    // İşletme ana profili (P1: Davetli kişi henüz personel olmadan işletme profilini okuyamaz!)
+    // İşletme ana belgesi ve alt koleksiyonları
     match /shops/{shopId} {
       allow read: if isShopMember(shopId) && passes2FA(shopId);
 
-      // P0: İşletme oluşturulurken ownerUid mutlaka oluşturan kişinin UID'si olmalı
       allow create: if isSignedIn() &&
         request.auth.uid == shopId &&
         request.resource.data.ownerUid == request.auth.uid &&
         noPlaintextPassword();
 
-      // P0: Profil güncellenirken ownerUid değiştirilemez
       allow update: if isShopOwner(shopId) &&
         passes2FA(shopId) &&
         request.resource.data.ownerUid == resource.data.ownerUid &&
@@ -157,16 +157,35 @@ service cloud.firestore {
 
       allow delete: if isShopOwner(shopId) && passes2FA(shopId);
 
-      // P0: Sınırlı 2FA yapılandırma belgesi — İşletme üyeleri OTP başlatmak için okuyabilir
+      // P1: Genel 2FA yapılandırma belgesi — Personel gizli e-postayı görmeden yalnızca 2FA durumunu okuyabilir
       match /security/config {
         allow read: if isShopMember(shopId);
         allow create: if isShopOwner(shopId) &&
-          request.resource.data.keys().hasOnly(['twoFactorEnabled', 'twoFactorChannel', 'twoFactorTarget', 'updatedAt']) &&
-          request.resource.data.twoFactorEnabled is bool;
+          request.resource.data.keys().hasOnly(['twoFactorEnabled', 'twoFactorChannel', 'updatedAt']) &&
+          request.resource.data.twoFactorEnabled is bool &&
+          request.resource.data.twoFactorChannel is string &&
+          request.resource.data.updatedAt is string;
         allow update: if isShopOwner(shopId) &&
           passes2FA(shopId) &&
-          request.resource.data.keys().hasOnly(['twoFactorEnabled', 'twoFactorChannel', 'twoFactorTarget', 'updatedAt']) &&
-          request.resource.data.twoFactorEnabled is bool;
+          request.resource.data.keys().hasOnly(['twoFactorEnabled', 'twoFactorChannel', 'updatedAt']) &&
+          request.resource.data.twoFactorEnabled is bool &&
+          request.resource.data.twoFactorChannel is string &&
+          request.resource.data.updatedAt is string;
+        allow delete: if isShopOwner(shopId) && passes2FA(shopId);
+      }
+
+      // P1: Gizli 2FA hedef bilgisi (twoFactorTarget) — Yalnızca işletme sahibi okuyup yönetebilir
+      match /security/private {
+        allow read: if isShopOwner(shopId);
+        allow create: if isShopOwner(shopId) &&
+          request.resource.data.keys().hasOnly(['twoFactorTarget', 'updatedAt']) &&
+          request.resource.data.twoFactorTarget is string &&
+          request.resource.data.updatedAt is string;
+        allow update: if isShopOwner(shopId) &&
+          passes2FA(shopId) &&
+          request.resource.data.keys().hasOnly(['twoFactorTarget', 'updatedAt']) &&
+          request.resource.data.twoFactorTarget is string &&
+          request.resource.data.updatedAt is string;
         allow delete: if isShopOwner(shopId) && passes2FA(shopId);
       }
 
@@ -363,7 +382,38 @@ service cloud.firestore {
             )
           );
 
-        allow update, delete: if isShopOwner(shopId) && passes2FA(shopId);
+        // P0: Yalnızca manuel kasa kayıtları güncellenebilir; bağlantılı tahsilatlar değiştirilemez
+        allow update: if isShopOwner(shopId) &&
+          passes2FA(shopId) &&
+          resource.data.txSource == 'manual' &&
+          request.resource.data.txSource == 'manual' &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.title is string &&
+          request.resource.data.title.size() > 0 &&
+          request.resource.data.amount is number &&
+          request.resource.data.amount > 0;
+
+        // P0: Bağlantılı tahsilatlar yalnızca ilişkili randevu/müşteri kaydıyla aynı atomik işlemde silinebilir
+        allow delete: if isShopOwner(shopId) && passes2FA(shopId) && (
+          resource.data.txSource == 'manual' ||
+          (
+            resource.data.txSource == 'appointment' &&
+            resource.data.appointmentId is string &&
+            (
+              !exists(/databases/$(database)/documents/shops/$(shopId)/appointments/$(resource.data.appointmentId)) ||
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/appointments/$(resource.data.appointmentId)).data.status == 'pending'
+            )
+          ) ||
+          (
+            resource.data.txSource == 'debt_payment' &&
+            resource.data.customerId is string &&
+            (
+              !exists(/databases/$(database)/documents/shops/$(shopId)/customers/$(resource.data.customerId)) ||
+              getAfter(/databases/$(database)/documents/shops/$(shopId)/customers/$(resource.data.customerId)).data.debt ==
+                (get(/databases/$(database)/documents/shops/$(shopId)/customers/$(resource.data.customerId)).data.debt + resource.data.amount)
+            )
+          )
+        );
       }
 
       // Hizmetler & Ürünler

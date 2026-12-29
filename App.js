@@ -1278,6 +1278,14 @@ export default function App() {
       return false;
     }
 
+    const isOwnerAccount = (shopSnap.data().ownerUid || shopId) === firebaseUser.uid;
+    // P1: Gizli twoFactorTarget bilgisini yalnızca işletme sahibi security/private üzerinden okur
+    const privateSecSnap = isOwnerAccount
+      ? await getDoc(doc(db, 'shops', shopId, 'security', 'private')).catch(() => null)
+      : null;
+    const privateSecData =
+      privateSecSnap && privateSecSnap.exists() ? privateSecSnap.data() : null;
+
     const loadedProfile = sanitizeProfile({
       shopId,
       ownerUid: shopSnap.data().ownerUid || shopId,
@@ -1286,23 +1294,37 @@ export default function App() {
         secConfig ? secConfig.twoFactorEnabled : shopSnap.data().twoFactorEnabled
       ),
       twoFactorChannel: secConfig?.twoFactorChannel || shopSnap.data().twoFactorChannel || 'email',
-      twoFactorTarget:
-        secConfig?.twoFactorTarget ||
-        shopSnap.data().twoFactorTarget ||
-        shopSnap.data().email ||
-        emailLower
+      twoFactorTarget: isOwnerAccount
+        ? privateSecData?.twoFactorTarget ||
+          secConfig?.twoFactorTarget ||
+          shopSnap.data().twoFactorTarget ||
+          shopSnap.data().email ||
+          emailLower
+        : emailLower
     });
 
-    // P0 Geçiş (Migration): Eski işletmede security/config belgesi yoksa işletme sahibi girişinde otomatik oluştur
-    if (!secConfig && loadedProfile.ownerUid === firebaseUser.uid) {
-      await cloudWrite(() =>
-        setDoc(doc(db, 'shops', shopId, 'security', 'config'), {
-          twoFactorEnabled: Boolean(shopSnap.data().twoFactorEnabled),
-          twoFactorChannel: shopSnap.data().twoFactorChannel || 'email',
-          twoFactorTarget: shopSnap.data().twoFactorTarget || shopSnap.data().email || emailLower,
-          updatedAt: formatNowLabel()
-        })
-      );
+    // P0/P1 Geçiş (Migration): Eski işletmede security/config veya security/private yoksa sahip girişinde otomatik oluştur
+    if (isOwnerAccount) {
+      if (!secConfig || secConfig.twoFactorTarget) {
+        await cloudWrite(() =>
+          setDoc(doc(db, 'shops', shopId, 'security', 'config'), {
+            twoFactorEnabled: Boolean(
+              secConfig ? secConfig.twoFactorEnabled : shopSnap.data().twoFactorEnabled
+            ),
+            twoFactorChannel:
+              secConfig?.twoFactorChannel || shopSnap.data().twoFactorChannel || 'email',
+            updatedAt: formatNowLabel()
+          })
+        );
+      }
+      if (!privateSecData) {
+        await cloudWrite(() =>
+          setDoc(doc(db, 'shops', shopId, 'security', 'private'), {
+            twoFactorTarget: loadedProfile.twoFactorTarget || emailLower,
+            updatedAt: formatNowLabel()
+          })
+        );
+      }
     }
 
     setBusinessProfile((prev) => ({ ...prev, ...loadedProfile }));
@@ -1605,6 +1627,11 @@ export default function App() {
         setDoc(doc(db, 'shops', shopId, 'security', 'config'), {
           twoFactorEnabled: false,
           twoFactorChannel: 'email',
+          updatedAt: formatNowLabel()
+        })
+      );
+      const w2Private = await cloudWrite(() =>
+        setDoc(doc(db, 'shops', shopId, 'security', 'private'), {
           twoFactorTarget: mail,
           updatedAt: formatNowLabel()
         })
@@ -1623,7 +1650,7 @@ export default function App() {
         })
       );
 
-      if (!w1.ok || !w2.ok || !w3.ok || !w4.ok) {
+      if (!w1.ok || !w2.ok || !w2Private.ok || !w3.ok || !w4.ok) {
         notify('Hesap açıldı ancak bulut profil kaydı tamamlanamadı. Bağlantınızı kontrol edin.');
         return;
       }
